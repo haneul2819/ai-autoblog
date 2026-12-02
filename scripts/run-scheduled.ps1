@@ -126,6 +126,42 @@ if ($needed -le 0) {
 
 Write-Log ("RUN | 시작 — 오늘 {0}/{1}편, 이번에 {2}편 보충 (모드 {3})" -f $todayCount, $postsPerDay, $needed, $mode)
 
+# ── 알림 ──────────────────────────────────────────────────────────────────
+# 로그에만 남기면 아무도 모른다. 2026-11-10 ~ 12-02 에 로그인이 끊긴 걸 22일 동안
+# 몰랐던 일이 있었다. 사람 손이 필요한 실패는 화면에 띄우고 바탕화면에 남긴다.
+$notifier = Join-Path $Root 'scripts\notify.ps1'
+$markerName = 'AI브리핑-자동발행-중단.txt'
+
+function Show-Alert {
+  param([string]$Title, [string]$Message)
+  if (-not (Test-Path -LiteralPath $notifier)) { return }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $notifier `
+    -Title $Title -Message $Message -Marker $markerName | Out-Host
+}
+
+function Clear-Alert {
+  if (-not (Test-Path -LiteralPath $notifier)) { return }
+  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $notifier `
+    -Clear -Marker $markerName | Out-Null
+}
+
+# 생성 세션이 인증 때문에 죽었는지 본다. 인증 문제면 5분 뒤 재시도도 똑같이 죽으므로
+# 기다릴 이유가 없다. generate-post.sh 가 남긴 원본 응답에서 판별한다.
+function Test-AuthFailure {
+  $rawDir = Join-Path $Root 'logs\raw'
+  if (-not (Test-Path -LiteralPath $rawDir)) { return $false }
+  $newest = Get-ChildItem -LiteralPath $rawDir -Filter '*.json' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -gt (Get-Date).AddMinutes(-10) } |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+  if (-not $newest) { return $false }
+  try {
+    $text = Get-Content -LiteralPath $newest.FullName -Raw -Encoding UTF8
+    return ($text -match 'OAuth session expired' -or $text -match 'Failed to authenticate')
+  } catch {
+    return $false
+  }
+}
+
 # ── 한 편 생성 ────────────────────────────────────────────────────────────
 function Invoke-Generate {
   # 성공하면 $true. 세부 결과(제목·소요시간)는 generate-post.sh가 직접 로그에 남긴다.
@@ -145,7 +181,16 @@ for ($i = 1; $i -le $needed; $i++) {
 
   if (Invoke-Generate) {
     $made++
+    Clear-Alert
     continue
+  }
+
+  if (Test-AuthFailure) {
+    Write-Log 'AUTHFAIL | claude CLI 로그인이 끊겼다. 재시도해도 같으므로 바로 중단한다.'
+    Show-Alert -Title 'AI 브리핑 자동 발행이 멈췄습니다' `
+      -Message 'claude CLI 로그인이 만료됐습니다. PowerShell에서 claude auth login 을 실행해 다시 로그인해 주세요. 그때까지 새 글이 올라가지 않습니다.'
+    Write-Log ("RUN | 종료 — 이번 실행 {0}편 생성" -f $made)
+    exit 1
   }
 
   Write-Log 'RETRY | 실패. 5분 뒤 한 번만 다시 시도한다.'
@@ -158,10 +203,18 @@ for ($i = 1; $i -le $needed; $i++) {
 
   if (Invoke-Generate) {
     $made++
+    Clear-Alert
     continue
   }
 
-  Write-Log 'ABORT | 재시도도 실패했다. 로그만 남기고 끝낸다.'
+  Write-Log 'ABORT | 재시도도 실패했다.'
+  if (Test-AuthFailure) {
+    Show-Alert -Title 'AI 브리핑 자동 발행이 멈췄습니다' `
+      -Message 'claude CLI 로그인이 만료됐습니다. PowerShell에서 claude auth login 을 실행해 다시 로그인해 주세요.'
+  } else {
+    Show-Alert -Title 'AI 브리핑 자동 발행이 두 번 연속 실패했습니다' `
+      -Message '인증 문제는 아닙니다. logs 폴더의 최근 기록과 logs\raw 의 원본 응답을 확인해 주세요.'
+  }
   Write-Log ("RUN | 종료 — 이번 실행 {0}편 생성" -f $made)
   exit 1
 }
